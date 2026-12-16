@@ -35,8 +35,14 @@ if [[ -n "${LSB_JOBINDEX:-}" && "$LSB_JOBINDEX" != "0" ]]; then
 fi
 
 export EARTHML_JOB_LOG="$LOG_DIR/job_${JOB_ID}.log"
+ANSI_LOG="$LOG_DIR/job_${JOB_ID}.ansi"
 
-exec >> "$EARTHML_JOB_LOG" 2>&1
+touch "$EARTHML_JOB_LOG" "$ANSI_LOG"
+
+exec > >(
+    tee -a "$ANSI_LOG" |
+    sed -u -E 's/\x1B\[[0-9;]*m//g' >> "$EARTHML_JOB_LOG"
+) 2>&1
 
 trap 'rc=$?; echo "======================================================"; echo "Job finished: $(date -Is)"; echo "Exit code: $rc"; echo "======================================================"' EXIT
 
@@ -58,10 +64,10 @@ export LANG=C.utf8
 export LC_ALL=C.utf8
 
 # Rich rendering
-# unset NO_COLOR
-# export FORCE_COLOR=1
-unset FORCE_COLOR
-export NO_COLOR=1
+unset NO_COLOR
+export FORCE_COLOR=1
+# unset FORCE_COLOR
+# export NO_COLOR=1
 export COLUMNS=160
 
 # ==========================================================

@@ -1,0 +1,109 @@
+#!/bin/bash
+
+#BSUB -J MLBC
+#BSUB -P F000
+#BSUB -q g_medium
+#BSUB -n 16
+#BSUB -M 128G
+#BSUB -R "span[hosts=1]"
+#BSUB -gpu "num=1"
+#BSUB -W 06:00
+
+set -e
+set -o pipefail
+
+# ==========================================================
+# Job configuration
+# ==========================================================
+
+ROOT_DIR="/work/cmcc/jd19424/ML/MLBC"
+PYTHON_SCRIPT="train.py"
+
+SCRIPT_DIR="$ROOT_DIR/scripts"
+EARTHML_DIR="$ROOT_DIR/earthML"
+LOG_DIR="$ROOT_DIR/logs"
+mkdir -p "$LOG_DIR"
+
+# ==========================================================
+# Job logging
+# ==========================================================
+
+JOB_ID="${LSB_JOBID}"
+
+if [[ -n "${LSB_JOBINDEX:-}" && "$LSB_JOBINDEX" != "0" ]]; then
+    JOB_ID="${JOB_ID}_${LSB_JOBINDEX}"
+fi
+
+export EARTHML_JOB_LOG="$LOG_DIR/job_${JOB_ID}.log"
+
+exec >> "$EARTHML_JOB_LOG" 2>&1
+
+trap 'rc=$?; echo "======================================================"; echo "Job finished: $(date -Is)"; echo "Exit code: $rc"; echo "======================================================"' EXIT
+
+# ==========================================================
+# Environment
+# ==========================================================
+
+cd "$ROOT_DIR"
+
+source load_modules.sh
+
+# Python environment
+export PYTHONUNBUFFERED=1
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+
+# UTF-8 locale
+export LANG=C.utf8
+export LC_ALL=C.utf8
+
+# Rich rendering
+# unset NO_COLOR
+# export FORCE_COLOR=1
+unset FORCE_COLOR
+export NO_COLOR=1
+export COLUMNS=160
+
+# ==========================================================
+# Job information
+# ==========================================================
+
+echo "======================================================"
+echo "MLBC training job"
+echo "======================================================"
+echo "Job ID:      ${LSB_JOBID}"
+echo "Job name:    ${LSB_JOBNAME}"
+echo "Queue:       ${LSB_QUEUE}"
+echo "Host:        $(hostname)"
+echo "Start time:  $(date -Is)"
+echo "CPU slots:   ${LSB_DJOB_NUMPROC}"
+echo "GPU devices: ${CUDA_VISIBLE_DEVICES}"
+echo "Directory:   $(pwd)"
+echo "MLBC scripts Git information:"
+git -C "$SCRIPT_DIR" rev-parse HEAD
+git -C "$SCRIPT_DIR" status --short
+echo "EarthML Git information:"
+git -C "$EARTHML_DIR" rev-parse HEAD
+git -C "$EARTHML_DIR" status --short
+echo "Job log:     ${EARTHML_JOB_LOG}"
+echo "======================================================"
+
+cd "$SCRIPT_DIR"
+
+echo "Git working tree:"
+git status --short
+
+echo "Python environment:"
+uv run python --version
+
+echo "GPU information:"
+nvidia-smi
+
+echo "System memory:"
+free -h
+
+# ==========================================================
+# Training
+# ==========================================================
+
+uv run python -u "${PYTHON_SCRIPT}"

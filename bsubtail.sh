@@ -18,7 +18,7 @@ echo "$output"
 job_id=$(echo "$output" | awk -F '[<>]' '{print $2}')
 [[ "$job_id" =~ ^[0-9]+$ ]] || exit 1
 
-log_file="$LOG_DIR/job_${job_id}.log"
+log_file="$LOG_DIR/job_${job_id}.ansi"
 tail_pid=""
 
 cleanup() {
@@ -28,20 +28,41 @@ cleanup() {
     fi
 }
 
-cancel_job() {
+confirm_action() {
+    local answer
+
+    # Pause log monitoring
+    kill -STOP "$tail_pid" 2>/dev/null
+
     echo
-    echo "Cancelling job $job_id..."
-    bkill "$job_id"
-    exit 130
+    read -r -p "$1 [y/N]: " answer < /dev/tty
+
+    # Resume log monitoring
+    kill -CONT "$tail_pid" 2>/dev/null
+
+    [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+cancel_job() {
+    if confirm_action "Cancel LSF job $job_id?"; then
+        echo "Cancelling job $job_id..."
+        bkill "$job_id" || return
+        exit 130
+    fi
+
+    echo "Cancellation aborted. Resuming monitoring..."
 }
 
 detach_job() {
-    echo
-    echo "Detached from job $job_id."
-    echo "Job remains running."
-    echo "Resume monitoring with:"
-    echo "  tail -F $log_file"
-    exit 0
+    if confirm_action "Detach from job $job_id?"; then
+        echo "Detached from job $job_id."
+        echo "Job remains running."
+        echo "Resume monitoring with:"
+        echo "  tail -F $log_file"
+        exit 0
+    fi
+
+    echo "Detachment aborted. Resuming monitoring..."
 }
 
 trap cleanup EXIT

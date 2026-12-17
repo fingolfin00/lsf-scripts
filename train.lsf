@@ -2,12 +2,14 @@
 
 #BSUB -J MLBC
 #BSUB -P F000
-#BSUB -q g_medium
-#BSUB -n 16
+# #BSUB -q g_medium
+#BSUB -q g_short
+#BSUB -n 8
 #BSUB -M 128G
 #BSUB -R "span[hosts=1]"
 #BSUB -gpu "num=1"
-#BSUB -W 06:00
+#BSUB -W 00:30
+# #BSUB -W 01:00
 
 set -e
 set -o pipefail
@@ -17,7 +19,22 @@ set -o pipefail
 # ==========================================================
 
 ROOT_DIR="/work/cmcc/jd19424/ML/MLBC"
+
 PYTHON_SCRIPT="train.py"
+# PYTHON_SCRIPT="inference.py"
+# PYTHON_SCRIPT="benchmark_model_compile.py"
+# PYTHON_SCRIPT="test_concurrency.py"
+
+PYTHON_ARGS=(
+    # --modes reference compile_eager compile_aot_eager compile_default reference_fp16 compile_fp16
+    # --batch 4
+    # --height 250
+    # --width 701
+    # --warmup 6
+    # --repeats 20
+    # --accumulate-grad-batches 2
+    # --fp16-init-scale 1024
+)
 
 SCRIPT_DIR="$ROOT_DIR/scripts"
 EARTHML_DIR="$ROOT_DIR/earthML"
@@ -71,6 +88,32 @@ export FORCE_COLOR=1
 export COLUMNS=160
 
 # ==========================================================
+# PyTorch compilation
+# ==========================================================
+
+# module load gcc-12.2.0/12.2.0
+# module load cuda-toolkit/12.2-compat-forward-compatible
+
+# export CC="/juno/opt/gcc/12.2.0/bin/gcc"
+# export CXX="/juno/opt/gcc/12.2.0/bin/g++"
+
+# export TRITON_PTXAS_PATH="$CUDA_HOME/bin/ptxas"
+
+# export TORCHINDUCTOR_COMPILE_THREADS=4
+# export TORCHINDUCTOR_CACHE_DIR="${TMPDIR:-/tmp}/torchinductor_${JOB_ID}"
+# export TRITON_CACHE_DIR="${TMPDIR:-/tmp}/triton_${JOB_ID}"
+
+# mkdir -p "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR"
+
+# echo "Compiler environment:"
+# "$CC" --version
+# "$CXX" --version
+
+# echo "CUDA toolkit:"
+# nvcc --version
+# "$TRITON_PTXAS_PATH" --version
+
+# ==========================================================
 # Job information
 # ==========================================================
 
@@ -92,6 +135,10 @@ echo "EarthML Git information:"
 git -C "$EARTHML_DIR" rev-parse HEAD
 git -C "$EARTHML_DIR" status --short
 echo "Job log:     ${EARTHML_JOB_LOG}"
+echo "Python script: ${PYTHON_SCRIPT}"
+echo "Python args:   ${PYTHON_ARGS[*]}"
+# echo "Inductor cache: ${TORCHINDUCTOR_CACHE_DIR}"
+# echo "Triton cache:   ${TRITON_CACHE_DIR}"
 echo "======================================================"
 
 cd "$SCRIPT_DIR"
@@ -112,4 +159,4 @@ free -h
 # Training
 # ==========================================================
 
-uv run python -u "${PYTHON_SCRIPT}"
+uv run python -u "${PYTHON_SCRIPT}" "${PYTHON_ARGS[@]}"

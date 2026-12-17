@@ -2,14 +2,11 @@
 
 #BSUB -J MLBC
 #BSUB -P F000
-# #BSUB -q g_medium
-# #BSUB -W 01:00
 #BSUB -q g_short
 #BSUB -W 00:30
 #BSUB -n 4
 #BSUB -M 128G
 #BSUB -R "span[hosts=1]"
-#BSUB -gpu "num=1"
 
 set -e
 set -o pipefail
@@ -18,16 +15,16 @@ set -o pipefail
 # Job configuration
 # ==========================================================
 
-# Can be set from env, e.g.: MLBC_PYTHON_SCRIPT=run/inference.py
 PYTHON_SCRIPT="${MLBC_PYTHON_SCRIPT:-run/train.py}"
-# PYTHON_SCRIPT="${MLBC_PYTHON_SCRIPT:-run/inference.py}"
+STAGE="${MLBC_STAGE:-}"
+PYTHON_ARGS=()
 
-PYTHON_ARGS=(
-)
+case "$STAGE:$PYTHON_SCRIPT" in
+    :run/train.py|:run/test.py|train:run/train.py|test:run/test.py|infer:run/test.py|consolidate:run/test.py) ;;
+    *) echo "Unsupported stage/entry point: $STAGE:$PYTHON_SCRIPT" >&2; exit 1 ;;
+esac
 
-# Folders
 ROOT_DIR="${MLBC_ROOT_DIR:-/work/cmcc/jd19424/ML/MLBC}"
-
 JOB_DIR="$ROOT_DIR/jobs"
 SCRIPT_DIR="$ROOT_DIR/scripts"
 EARTHML_DIR="$ROOT_DIR/earthML"
@@ -50,13 +47,10 @@ if [[ ! "$ARRAY_INDEX" =~ ^(0|[1-9][0-9]*)$ ]]; then
     echo "Invalid LSB_JOBINDEX: $ARRAY_INDEX" >&2
     exit 1
 fi
-
 if [[ "$ARRAY_INDEX" != "0" ]]; then
     JOB_ID="${JOB_ID}_${ARRAY_INDEX}"
 fi
 
-# submit.sh supplies one absolute directory shared by all array elements.
-# Direct bsub / bsubtail submissions retain the original flat log directory.
 if [[ "$LOG_DIR" != /* ]]; then
     echo "Expected an absolute MLBC_LOG_DIR: $LOG_DIR" >&2
     exit 1
@@ -65,7 +59,6 @@ mkdir -p "$LOG_DIR"
 
 export EARTHML_JOB_LOG="$LOG_DIR/job_${JOB_ID}.log"
 ANSI_LOG="$LOG_DIR/job_${JOB_ID}.ansi"
-
 touch "$EARTHML_JOB_LOG" "$ANSI_LOG"
 
 exec > >(
@@ -79,10 +72,13 @@ trap 'rc=$?; echo "======================================================"; echo
 # Task group selection
 # ==========================================================
 
-# LSF assigns one-based array indices; zero denotes an ordinary job.
-# For ordinary jobs, leave selection to the Python entry point unless
-# a single task group was explicitly selected in the submission environment.
-if [[ "$ARRAY_INDEX" != "0" ]]; then
+if [[ "$STAGE" == consolidate ]]; then
+    if [[ "$ARRAY_INDEX" != 0 || -n "${MLBC_TASK_GROUP:-}" ]]; then
+        echo "Consolidation must be a single job without task group selection" >&2
+        exit 1
+    fi
+    unset MLBC_TASK_GROUP
+elif [[ "$ARRAY_INDEX" != 0 ]]; then
     if [[ -n "${MLBC_TASK_GROUP:-}" && "$MLBC_TASK_GROUP" != "$ARRAY_INDEX" ]]; then
         echo "MLBC_TASK_GROUP=$MLBC_TASK_GROUP conflicts with LSB_JOBINDEX=$ARRAY_INDEX" >&2
         exit 1
@@ -95,9 +91,8 @@ elif [[ ! "$MLBC_TASK_GROUP" =~ ^[1-9][0-9]*$ ]]; then
     exit 1
 fi
 
-# Planning is performed before submission
-if [[ "${MLBC_LIST_TASK_GROUPS:-0}" == "1" ]]; then
-    echo "MLBC_LIST_TASK_GROUPS=1 is for planning only; unset it before bsub." >&2
+if [[ "${MLBC_LIST_TASK_GROUPS:-0}" == 1 || "${MLBC_SUBMIT_PLAN:-0}" == 1 ]]; then
+    echo "Planning flags must not be inherited by worker jobs." >&2
     exit 1
 fi
 
@@ -106,10 +101,8 @@ fi
 # ==========================================================
 
 cd "$ROOT_DIR"
+source "$JOB_DIR/load_modules.sh"
 
-source "$JOB_DIR"/load_modules.sh
-
-# Use the prepared shared environment without uv synchronization
 if [[ "$VENV_DIR" != /* || ! -x "$PYTHON" ]]; then
     echo "Expected an existing absolute virtual environment: $VENV_DIR" >&2
     exit 1
@@ -120,43 +113,41 @@ if [[ ! -f "$SCRIPT_DIR/$PYTHON_SCRIPT" ]]; then
 fi
 export VIRTUAL_ENV="$VENV_DIR"
 export PATH="$VENV_DIR/bin:$PATH"
-export PYTHONUNBUFFERED=1
-export PYTHONUTF8=1
-export PYTHONIOENCODING=utf-8
-
-# UTF-8 locale
-export LANG=C.utf8
-export LC_ALL=C.utf8
-
-# Rich rendering
+export PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8
+export LANG=C.utf8 LC_ALL=C.utf8
 unset NO_COLOR
-export FORCE_COLOR=1
-# unset FORCE_COLOR
-# export NO_COLOR=1
-export COLUMNS=160
+export FORCE_COLOR=1 COLUMNS=160
+
+# Respect the allocated CPU slots, especially on the serial CPU queues.
+if [[ "$STAGE" == consolidate ]]; then
+    export CUDA_VISIBLE_DEVICES=""
+    export OMP_NUM_THREADS="${LSB_DJOB_NUMPROC:-1}"
+    export MKL_NUM_THREADS="$OMP_NUM_THREADS"
+    export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS"
+    export NUMEXPR_NUM_THREADS="$OMP_NUM_THREADS"
+    export VECLIB_MAXIMUM_THREADS="$OMP_NUM_THREADS"
+    export DASK_NUM_WORKERS="$OMP_NUM_THREADS"
+    export ZARR_THREADING__MAX_WORKERS="$OMP_NUM_THREADS"
+    export ZARR_ASYNC__CONCURRENCY="$OMP_NUM_THREADS"
+    export BLOSC_NTHREADS="$OMP_NUM_THREADS"
+fi
 
 # ==========================================================
-# PyTorch compilation
+# PyTorch compilation (optional)
 # ==========================================================
 
 # module load gcc-12.2.0/12.2.0
 # module load cuda-toolkit/12.2-compat-forward-compatible
-
 # export CC="/juno/opt/gcc/12.2.0/bin/gcc"
 # export CXX="/juno/opt/gcc/12.2.0/bin/g++"
-
 # export TRITON_PTXAS_PATH="$CUDA_HOME/bin/ptxas"
-
 # export TORCHINDUCTOR_COMPILE_THREADS=4
 # export TORCHINDUCTOR_CACHE_DIR="${TMPDIR:-/tmp}/torchinductor_${JOB_ID}"
 # export TRITON_CACHE_DIR="${TMPDIR:-/tmp}/triton_${JOB_ID}"
-
 # mkdir -p "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR"
-
 # echo "Compiler environment:"
 # "$CC" --version
 # "$CXX" --version
-
 # echo "CUDA toolkit:"
 # nvcc --version
 # "$TRITON_PTXAS_PATH" --version
@@ -169,14 +160,15 @@ echo "======================================================"
 echo "MLBC execution job"
 echo "======================================================"
 echo "Job ID:      ${LSB_JOBID}"
+echo "Stage:       ${STAGE:-direct}"
 echo "Array index: $ARRAY_INDEX"
 echo "Task group:  ${MLBC_TASK_GROUP:-automatic}"
-echo "Job name:    ${LSB_JOBNAME}"
-echo "Queue:       ${LSB_QUEUE}"
+echo "Job name:    ${LSB_JOBNAME:-unknown}"
+echo "Queue:       ${LSB_QUEUE:-unknown}"
 echo "Host:        $(hostname)"
 echo "Start time:  $(date -Is)"
-echo "CPU slots:   ${LSB_DJOB_NUMPROC}"
-echo "GPU devices: ${CUDA_VISIBLE_DEVICES}"
+echo "CPU slots:   ${LSB_DJOB_NUMPROC:-unknown}"
+echo "GPU devices: ${CUDA_VISIBLE_DEVICES:-none specified}"
 echo "Directory:   $(pwd)"
 echo "MLBC scripts Git information:"
 git -C "$SCRIPT_DIR" rev-parse HEAD
@@ -189,22 +181,19 @@ echo "Log folder:  $LOG_DIR"
 echo "Job log:     ${EARTHML_JOB_LOG}"
 echo "Python script: ${PYTHON_SCRIPT}"
 echo "Python args:   ${PYTHON_ARGS[*]}"
-# echo "Inductor cache: ${TORCHINDUCTOR_CACHE_DIR}"
-# echo "Triton cache:   ${TRITON_CACHE_DIR}"
 echo "======================================================"
 
 cd "$SCRIPT_DIR"
-
 echo "Git working tree:"
 git status --short
-
 echo "Python environment: $VENV_DIR"
 "$PYTHON" --version
 "$PYTHON" -c 'import earthml; print("EarthML source:", earthml.__file__)'
 
-echo "GPU information:"
-nvidia-smi
-
+if [[ "$STAGE" != consolidate ]]; then
+    echo "GPU information:"
+    nvidia-smi
+fi
 echo "System memory:"
 free -h
 

@@ -3,6 +3,10 @@
 set -e
 set -o pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+source "$SCRIPT_DIR/utils/logging.sh"
+
 # ==========================================================
 # Configuration
 # ==========================================================
@@ -31,7 +35,7 @@ Usage: ./monitor.sh [workflow_directory | job_id | --latest] [options]
   --watch                  Refresh continuously (Ctrl+C only stops monitoring)
   --interval SECONDS       Refresh interval (default 5)
   --tasks                  Show individual task statuses
-  --follow STAGE [INDEX]   Follow one ANSI log; index required for arrays
+  --follow STAGE [INDEX]   Follow one job log; index required for arrays
   -h, --help               Show help
 Environment: MLBC_ROOT_DIR (same project root as submit.sh).
 USAGE
@@ -164,9 +168,12 @@ read_jobs() {
 follow_log() {
     local id count suffix= file
     (( WATCH == 0 && TASKS == 0 )) || fail 'Use --follow separately from --watch or --tasks'
+
     [[ -n "${COUNT[$FOLLOW_STAGE]:-}" ]] || fail 'Stage not in workflow'
+
     id=${IDS[$FOLLOW_STAGE]:-}
     [[ -n "$id" ]] || fail 'Stage has no recorded job ID'
+
     count=${COUNT[$FOLLOW_STAGE]}
 
     if (( count > 1 )); then
@@ -178,9 +185,17 @@ follow_log() {
             fail 'Single job has no array index'
     fi
 
-    file="$DIR/$FOLLOW_STAGE/job_${id}${suffix}.ansi"
+    file=$(resolve_log_file \
+        "$DIR/$FOLLOW_STAGE/job_${id}${suffix}"
+    )
+
     printf 'Following %s (Ctrl+C detaches; jobs continue).\n' "$file"
-    exec tail -n +1 -F -- "$file"
+
+    if [[ "$file" == *.ansi ]]; then
+        exec tail -n +1 -F -- "$file"
+    else
+        tail -n +1 -F -- "$file" | colorize_log
+    fi
 }
 
 # ==========================================================

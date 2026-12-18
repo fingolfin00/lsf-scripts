@@ -68,14 +68,9 @@ fi
 
 mkdir -p "$LOG_DIR"
 
+export EARTHML_LOG_MODE=batch
 export EARTHML_JOB_LOG="$LOG_DIR/job_${JOB_ID}.log"
-ANSI_LOG="$LOG_DIR/job_${JOB_ID}.ansi"
-touch "$EARTHML_JOB_LOG" "$ANSI_LOG"
-
-exec > >(
-    tee -a "$ANSI_LOG" |
-    sed -u -E 's/\x1B\[[0-9;]*m//g' >> "$EARTHML_JOB_LOG"
-) 2>&1
+exec >> "$EARTHML_JOB_LOG" 2>&1
 
 report_exit() {
     local rc=$?
@@ -136,10 +131,11 @@ export VIRTUAL_ENV="$VENV_DIR"
 export PATH="$VENV_DIR/bin:$PATH"
 export PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 export LANG=C.utf8 LC_ALL=C.utf8
-unset NO_COLOR
-export FORCE_COLOR=1 COLUMNS=160
 
-# Configure CPU thread limits for consolidation.
+unset FORCE_COLOR
+export NO_COLOR=1
+
+# Configure CPU thread limits for consolidation
 if [[ "$STAGE" == consolidate ]]; then
     export CUDA_VISIBLE_DEVICES=""
 
@@ -216,7 +212,9 @@ echo "Python environment: $VENV_DIR"
 
 if [[ "$STAGE" != consolidate ]]; then
     echo "GPU information:"
-    nvidia-smi
+    nvidia-smi \
+        --query-gpu=index,name,memory.total,memory.free,driver_version \
+        --format=csv
 fi
 
 echo "System memory:"

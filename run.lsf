@@ -15,14 +15,22 @@ set -o pipefail
 # Job configuration
 # ==========================================================
 
-PYTHON_SCRIPT="${MLBC_PYTHON_SCRIPT:-run/train.py}"
-STAGE="${MLBC_STAGE:-}"
-PYTHON_ARGS=()
+# MLBC_PYTHON_SCRIPT, MLBC_LOG_DIR and MLBC_CAMPAIGN_NAME are supplied by submit.sh through the LSF job environment.
+# MLBC_TASK_GROUP is derived from LSB_JOBINDEX for job arrays.
 
-case "$STAGE:$PYTHON_SCRIPT" in
-    :run/train.py|:run/test.py|train:run/train.py|test:run/test.py|infer:run/test.py|consolidate:run/test.py) ;;
-    *) echo "Unsupported stage/entry point: $STAGE:$PYTHON_SCRIPT" >&2; exit 1 ;;
+PYTHON_SCRIPT="${MLBC_PYTHON_SCRIPT:-run/train.py}"
+
+case "$PYTHON_SCRIPT" in
+    run/train.py|run/test.py|run/consolidate.py)
+        ;;
+    *)
+        echo "Unsupported entry point: $PYTHON_SCRIPT" >&2
+        exit 1
+        ;;
 esac
+
+STAGE="${PYTHON_SCRIPT##*/}"
+STAGE="${STAGE%.py}"
 
 ROOT_DIR="${MLBC_ROOT_DIR:-/work/cmcc/jd19424/ML/MLBC}"
 JOB_DIR="$ROOT_DIR/jobs"
@@ -43,11 +51,13 @@ if [[ ! "$JOB_ID" =~ ^[1-9][0-9]*$ ]]; then
     echo "Missing or invalid LSB_JOBID: submit this script with bsub." >&2
     exit 1
 fi
+
 if [[ ! "$ARRAY_INDEX" =~ ^(0|[1-9][0-9]*)$ ]]; then
     echo "Invalid LSB_JOBINDEX: $ARRAY_INDEX" >&2
     exit 1
 fi
-if [[ "$ARRAY_INDEX" != "0" ]]; then
+
+if [[ "$ARRAY_INDEX" != 0 ]]; then
     JOB_ID="${JOB_ID}_${ARRAY_INDEX}"
 fi
 
@@ -55,6 +65,7 @@ if [[ "$LOG_DIR" != /* ]]; then
     echo "Expected an absolute MLBC_LOG_DIR: $LOG_DIR" >&2
     exit 1
 fi
+
 mkdir -p "$LOG_DIR"
 
 export EARTHML_JOB_LOG="$LOG_DIR/job_${JOB_ID}.log"
@@ -66,32 +77,40 @@ exec > >(
     sed -u -E 's/\x1B\[[0-9;]*m//g' >> "$EARTHML_JOB_LOG"
 ) 2>&1
 
-trap 'rc=$?; echo "======================================================"; echo "Job finished: $(date -Is)"; echo "Exit code: $rc"; echo "======================================================"' EXIT
+report_exit() {
+    local rc=$?
+
+    echo "======================================================"
+    echo "Job finished: $(date -Is)"
+    echo "Exit code: $rc"
+    echo "======================================================"
+}
+
+trap report_exit EXIT
 
 # ==========================================================
 # Task group selection
 # ==========================================================
 
-if [[ "$STAGE" == consolidate ]]; then
-    if [[ "$ARRAY_INDEX" != 0 || -n "${MLBC_TASK_GROUP:-}" ]]; then
-        echo "Consolidation must be a single job without task group selection" >&2
-        exit 1
-    fi
-    unset MLBC_TASK_GROUP
-elif [[ "$ARRAY_INDEX" != 0 ]]; then
-    if [[ -n "${MLBC_TASK_GROUP:-}" && "$MLBC_TASK_GROUP" != "$ARRAY_INDEX" ]]; then
+if [[ "$ARRAY_INDEX" != 0 ]]; then
+    if [[ -n "${MLBC_TASK_GROUP:-}" &&
+          "$MLBC_TASK_GROUP" != "$ARRAY_INDEX" ]]; then
         echo "MLBC_TASK_GROUP=$MLBC_TASK_GROUP conflicts with LSB_JOBINDEX=$ARRAY_INDEX" >&2
         exit 1
     fi
+
     export MLBC_TASK_GROUP="$ARRAY_INDEX"
+
 elif [[ -z "${MLBC_TASK_GROUP:-}" ]]; then
     unset MLBC_TASK_GROUP
+
 elif [[ ! "$MLBC_TASK_GROUP" =~ ^[1-9][0-9]*$ ]]; then
     echo "Invalid MLBC_TASK_GROUP: $MLBC_TASK_GROUP" >&2
     exit 1
 fi
 
-if [[ "${MLBC_LIST_TASK_GROUPS:-0}" == 1 || "${MLBC_SUBMIT_PLAN:-0}" == 1 ]]; then
+if [[ "${MLBC_LIST_TASK_GROUPS:-0}" == 1 ||
+      "${MLBC_SUBMIT_PLAN:-0}" == 1 ]]; then
     echo "Planning flags must not be inherited by worker jobs." >&2
     exit 1
 fi
@@ -107,10 +126,12 @@ if [[ "$VENV_DIR" != /* || ! -x "$PYTHON" ]]; then
     echo "Expected an existing absolute virtual environment: $VENV_DIR" >&2
     exit 1
 fi
+
 if [[ ! -f "$SCRIPT_DIR/$PYTHON_SCRIPT" ]]; then
     echo "Python entry point not found: $SCRIPT_DIR/$PYTHON_SCRIPT" >&2
     exit 1
 fi
+
 export VIRTUAL_ENV="$VENV_DIR"
 export PATH="$VENV_DIR/bin:$PATH"
 export PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8
@@ -118,18 +139,21 @@ export LANG=C.utf8 LC_ALL=C.utf8
 unset NO_COLOR
 export FORCE_COLOR=1 COLUMNS=160
 
-# Respect the allocated CPU slots, especially on the serial CPU queues.
+# Configure CPU thread limits for consolidation.
 if [[ "$STAGE" == consolidate ]]; then
     export CUDA_VISIBLE_DEVICES=""
-    export OMP_NUM_THREADS="${LSB_DJOB_NUMPROC:-1}"
-    export MKL_NUM_THREADS="$OMP_NUM_THREADS"
-    export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS"
-    export NUMEXPR_NUM_THREADS="$OMP_NUM_THREADS"
-    export VECLIB_MAXIMUM_THREADS="$OMP_NUM_THREADS"
-    export DASK_NUM_WORKERS="$OMP_NUM_THREADS"
-    export ZARR_THREADING__MAX_WORKERS="$OMP_NUM_THREADS"
-    export ZARR_ASYNC__CONCURRENCY="$OMP_NUM_THREADS"
-    export BLOSC_NTHREADS="$OMP_NUM_THREADS"
+
+    CPU_SLOTS="${LSB_DJOB_NUMPROC:-1}"
+
+    export OMP_NUM_THREADS="$CPU_SLOTS"
+    export MKL_NUM_THREADS="$CPU_SLOTS"
+    export OPENBLAS_NUM_THREADS="$CPU_SLOTS"
+    export NUMEXPR_NUM_THREADS="$CPU_SLOTS"
+    export VECLIB_MAXIMUM_THREADS="$CPU_SLOTS"
+    export DASK_NUM_WORKERS="$CPU_SLOTS"
+    export ZARR_THREADING__MAX_WORKERS="$CPU_SLOTS"
+    export ZARR_ASYNC__CONCURRENCY="$CPU_SLOTS"
+    export BLOSC_NTHREADS="$CPU_SLOTS"
 fi
 
 # ==========================================================
@@ -159,33 +183,33 @@ fi
 echo "======================================================"
 echo "MLBC execution job"
 echo "======================================================"
-echo "Job ID:      ${LSB_JOBID}"
-echo "Stage:       ${STAGE:-direct}"
-echo "Array index: $ARRAY_INDEX"
-echo "Task group:  ${MLBC_TASK_GROUP:-automatic}"
-echo "Job name:    ${LSB_JOBNAME:-unknown}"
-echo "Queue:       ${LSB_QUEUE:-unknown}"
-echo "Host:        $(hostname)"
-echo "Start time:  $(date -Is)"
-echo "CPU slots:   ${LSB_DJOB_NUMPROC:-unknown}"
-echo "GPU devices: ${CUDA_VISIBLE_DEVICES:-none specified}"
-echo "Directory:   $(pwd)"
+echo "Job ID:        $LSB_JOBID"
+echo "Stage:         $STAGE"
+echo "Array index:   $ARRAY_INDEX"
+echo "Task group:    ${MLBC_TASK_GROUP:-automatic}"
+echo "Job name:      ${LSB_JOBNAME:-unknown}"
+echo "Queue:         ${LSB_QUEUE:-unknown}"
+echo "Host:          $(hostname)"
+echo "Start time:    $(date -Is)"
+echo "CPU slots:     ${LSB_DJOB_NUMPROC:-unknown}"
+echo "GPU devices:   ${CUDA_VISIBLE_DEVICES-none specified}"
+echo "Directory:     $(pwd)"
+echo "Campaign:      ${MLBC_CAMPAIGN_NAME:-not specified}"
+echo "Log folder:    $LOG_DIR"
+echo "Job log:       $EARTHML_JOB_LOG"
+echo "Python script: $PYTHON_SCRIPT"
+echo "======================================================"
+
 echo "MLBC scripts Git information:"
 git -C "$SCRIPT_DIR" rev-parse HEAD
 git -C "$SCRIPT_DIR" status --short
+
 echo "EarthML Git information:"
 git -C "$EARTHML_DIR" rev-parse HEAD
 git -C "$EARTHML_DIR" status --short
-echo "Campaign:    ${MLBC_CAMPAIGN_NAME:-not specified}"
-echo "Log folder:  $LOG_DIR"
-echo "Job log:     ${EARTHML_JOB_LOG}"
-echo "Python script: ${PYTHON_SCRIPT}"
-echo "Python args:   ${PYTHON_ARGS[*]}"
-echo "======================================================"
 
 cd "$SCRIPT_DIR"
-echo "Git working tree:"
-git status --short
+
 echo "Python environment: $VENV_DIR"
 "$PYTHON" --version
 "$PYTHON" -c 'import earthml; print("EarthML source:", earthml.__file__)'
@@ -194,6 +218,7 @@ if [[ "$STAGE" != consolidate ]]; then
     echo "GPU information:"
     nvidia-smi
 fi
+
 echo "System memory:"
 free -h
 
@@ -201,4 +226,4 @@ free -h
 # Execution
 # ==========================================================
 
-"$PYTHON" -u "${PYTHON_SCRIPT}" "${PYTHON_ARGS[@]}"
+"$PYTHON" -u "$PYTHON_SCRIPT"

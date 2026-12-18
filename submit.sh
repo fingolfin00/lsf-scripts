@@ -8,6 +8,8 @@ EARTHML_DIR="$ROOT_DIR/earthML"
 VENV_DIR="${EARTHML_VENV:-$ROOT_DIR/.venv}"
 PYTHON="$VENV_DIR/bin/python"
 
+source "$JOB_DIR/utils/planning.sh"
+
 # ==========================================================
 # Defaults
 # ==========================================================
@@ -24,6 +26,7 @@ CONSOLIDATE_MEMORY=128G
 QUEUE_OVERRIDE= WALLTIME_OVERRIDE= CPUS_OVERRIDE= MEMORY_OVERRIDE=
 TRAIN_WALLTIME_OVERRIDE= TEST_WALLTIME_OVERRIDE=
 DRY_RUN=0
+SUBMIT_ALL=0
 
 # ==========================================================
 # Command-line interface
@@ -52,7 +55,8 @@ Default workflow: train_test. Default GPU preset: --medium.
   --consolidate-walltime HH:MM default 01:00
   --consolidate-cpus N         default 8 (s_* queues require one core)
   --consolidate-memory SIZE    default 128G
-  --dry-run                   plan only; no scheduler submissions/log folders
+  --submit-all                 submit all groups, including completed groups
+  --dry-run                    plan only; no scheduler submissions/log folders
   -h | --help
 Environment: MLBC_ROOT_DIR, EARTHML_VENV.
 Select machine, campaign and PARALLEL_BY in the scripts repository.
@@ -70,6 +74,7 @@ while (( $# )); do
             (( mode_seen == 0 )) || fail 'Specify only one workflow mode'
             MODE=$1; mode_seen=1; shift ;;
         --short|--medium|--long) PRESET=${1#--}; shift ;;
+        --submit-all) SUBMIT_ALL=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         --queue|--walltime|--cpus|--memory|--train-walltime|--test-walltime|--max-concurrent|--dependency|--consolidate-max-concurrent|--consolidate-queue|--consolidate-walltime|--consolidate-cpus|--consolidate-memory)
@@ -174,15 +179,21 @@ done
 [[ -f "$JOB_DIR/run.lsf" && -f "$JOB_DIR/load_modules.sh" ]] || fail 'Missing worker or module script'
 [[ -z "${MLBC_TASK_GROUP:-}" && "${MLBC_LIST_TASK_GROUPS:-0}" != 1 ]] || fail 'Unset task-group/planning overrides before submitting'
 
-unset MLBC_TASK_GROUP MLBC_LIST_TASK_GROUPS MLBC_SUBMIT_PLAN MLBC_STAGE MLBC_PYTHON_SCRIPT
+unset MLBC_TASK_GROUP MLBC_LIST_TASK_GROUPS MLBC_SUBMIT_PLAN MLBC_STAGE MLBC_PYTHON_SCRIPT MLBC_WORKFLOW
 
 # ==========================================================
 # Resolve task plans
 # ==========================================================
+
 TMP=$(mktemp -d)
+
 trap 'rm -rf -- "$TMP"' EXIT
+
 export MLBC_ROOT_DIR="$ROOT_DIR" EARTHML_VENV="$VENV_DIR"
+
 declare -A COUNTS ASSIGNMENTS TASKS NAMES
+declare -A PENDING SUBMIT_COUNTS PLANNED_PENDING
+
 CAMPAIGN_NAME=
 
 for stage in "${STAGES[@]}"; do
@@ -199,7 +210,10 @@ for stage in "${STAGES[@]}"; do
         unset FORCE_COLOR
         export NO_COLOR=1
         cd "$SCRIPT_DIR"
-        MLBC_LIST_TASK_GROUPS=1 MLBC_SUBMIT_PLAN=1 "$PYTHON" -u "$script"
+        MLBC_LIST_TASK_GROUPS=1 \
+            MLBC_SUBMIT_PLAN=1 \
+            MLBC_WORKFLOW="$MODE" \
+                "$PYTHON" -u "$script"
     ) > "$TMP/$stage.log" 2>&1
 
     rc=$?
@@ -210,15 +224,31 @@ for stage in "${STAGES[@]}"; do
     (( rc == 0 )) || fail "$stage planning failed (exit $rc); no jobs submitted"
     mapfile -t records < <(grep -E '^MLBC_PLAN[[:blank:]]' "$TMP/$stage.log" || true)
     mapfile -t signatures < <(grep -E '^MLBC_SIGNATURE[[:blank:]]' "$TMP/$stage.log" || true)
+    mapfile -t pending_records < <(grep -E '^MLBC_PENDING[[:blank:]]' "$TMP/$stage.log" || true)
 
-    (( ${#records[@]} == 1 && ${#signatures[@]} == 1 )) || fail "Missing or ambiguous $stage planning records; update utils/task_planning.py"
+    (( ${#records[@]} == 1 &&
+    ${#signatures[@]} == 1 &&
+    ${#pending_records[@]} == 1 )) ||
+        fail "Missing or ambiguous $stage planning records; update utils/task_planning.py"
+
     IFS=$'\t' read -r marker machine campaign count extra <<< "${records[0]}"
-
     [[ "$marker" == MLBC_PLAN && "$machine" == juno && -z "$extra" ]] || fail "Invalid plan or non-Juno machine: $machine"
     [[ "$campaign" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] && positive "$count" || fail 'Invalid campaign or group count'
-    IFS=$'\t' read -r marker assignment tasks extra <<< "${signatures[0]}"
 
+    IFS=$'\t' read -r marker assignment tasks extra <<< "${signatures[0]}"
     [[ "$marker" == MLBC_SIGNATURE && "$assignment" =~ ^[0-9a-f]{64}$ && "$tasks" =~ ^[0-9a-f]{64}$ && -z "$extra" ]] || fail 'Invalid task signatures'
+
+    IFS=$'\t' read -r marker pending extra <<< "${pending_records[0]}"
+    [[ "$marker" == MLBC_PENDING && -z "$extra" ]] || fail "Invalid pending task record for $stage"
+    validate_pending_indices "$pending" "$count" || fail "Invalid pending task indices for $stage: $pending"
+
+    PLANNED_PENDING[$stage]=$pending
+    if (( SUBMIT_ALL )); then
+        pending=$(all_group_indices "$count")
+    fi
+
+    PENDING[$stage]=$pending
+    SUBMIT_COUNTS[$stage]=$(pending_count "$pending")
 
     if [[ -z "$CAMPAIGN_NAME" ]]; then
         CAMPAIGN_NAME=$campaign
@@ -228,16 +258,29 @@ for stage in "${STAGES[@]}"; do
     COUNTS[$stage]=$count
     ASSIGNMENTS[$stage]=$assignment
     TASKS[$stage]=$tasks
+
     name="MLBC_${campaign}_${stage}"
+    submit_count=${SUBMIT_COUNTS[$stage]}
+
+    if (( submit_count == 0 )); then
+        NAMES[$stage]=REUSED
+        continue
+    fi
 
     if (( count > 1 )); then
+        indices=$(compress_group_indices "${PENDING[$stage]}")
+
         cap=${CONCURRENCY[$stage]}
-        if (( cap > count )); then
-            cap=$count
+
+        if (( cap > submit_count )); then
+            cap=$submit_count
         fi
-        name+="[1-${count}]%${cap}"
+
+        name+="[${indices}]%${cap}"
     fi
+
     (( ${#name} <= 255 )) || fail 'LSF job name too long'
+
     NAMES[$stage]=$name
 done
 
@@ -247,11 +290,33 @@ done
 
 first=${STAGES[0]}
 for stage in "${STAGES[@]}"; do
-    [[ "${TASKS[$stage]}" == "${TASKS[$first]}" ]] || fail 'Stages select different scientific tasks; no jobs submitted'
+    [[ "${TASKS[$stage]}" == "${TASKS[$first]}" ]] ||
+        fail 'Stages select different scientific tasks; no jobs submitted'
 done
 
 if [[ "$MODE" == train_test && "$DEPENDENCY" == paired ]]; then
-    [[ "${COUNTS[train]}" == "${COUNTS[test]}" && "${ASSIGNMENTS[train]}" == "${ASSIGNMENTS[test]}" ]] || fail 'Paired dependencies require identical group assignments; use --dependency all only if intentional'
+
+    if (( SUBMIT_COUNTS[train] > 0 &&
+          SUBMIT_COUNTS[test] > 0 )); then
+
+        if (( SUBMIT_COUNTS[train] != COUNTS[train] ||
+              SUBMIT_COUNTS[test] != COUNTS[test] )) ||
+           [[ "${PLANNED_PENDING[train]}" != "$(all_group_indices "${COUNTS[train]}")" ||
+              "${PLANNED_PENDING[test]}" != "$(all_group_indices "${COUNTS[test]}")" ]]; then
+
+            printf '%s\n' \
+                'Sparse workflow: switching to all-training-success dependency.'
+
+            DEPENDENCY=all
+
+        else
+            [[ "${COUNTS[train]}" == "${COUNTS[test]}" &&
+               "${ASSIGNMENTS[train]}" == "${ASSIGNMENTS[test]}" ]] ||
+                fail 'Paired dependencies require identical group assignments'
+        fi
+
+    fi
+
 fi
 
 # ==========================================================
@@ -263,11 +328,18 @@ printf '\nCampaign: %s\nWorkflow: %s\nDependency: %s\n' \
 printf 'Max concurrent GPU jobs per array: %s\n' "$MAX_CONCURRENT"
 printf 'Max concurrent consolidation jobs: %s\n' "$CONSOLIDATE_MAX_CONCURRENT"
 
+TOTAL_SUBMIT=0
 for stage in "${STAGES[@]}"; do
-    printf '%-12s groups=%s queue=%s walltime=%s cpus=%s memory=%s gpu=%s name=%s\n' \
-        "$stage" "${COUNTS[$stage]}" "${QUEUES[$stage]}" "${WALLTIMES[$stage]}" \
-        "${CPU_SLOTS[$stage]}" "${MEMORIES[$stage]}" "${GPUS[$stage]}" "${NAMES[$stage]}"
+    count=${COUNTS[$stage]}
+    submit_count=${SUBMIT_COUNTS[$stage]}
+    reused=$((count - submit_count))
+    TOTAL_SUBMIT=$((TOTAL_SUBMIT + submit_count))
+    printf '%-12s total=%s reused=%s submit=%s queue=%s walltime=%s cpus=%s memory=%s gpu=%s name=%s\n' \
+        "$stage" "$count" "$reused" "$submit_count" \
+        "${QUEUES[$stage]}" "${WALLTIMES[$stage]}" "${CPU_SLOTS[$stage]}" \
+        "${MEMORIES[$stage]}" "${GPUS[$stage]}" "${NAMES[$stage]}"
 done
+printf '\nTotal scheduler jobs required: %d\n' "$TOTAL_SUBMIT"
 
 if [[ "$MODE" == train_test && "$DEPENDENCY" == paired ]]; then
     printf 'Paired arrays may overlap; the concurrency cap is not workflow-wide.\n'
@@ -277,14 +349,23 @@ if (( DRY_RUN )); then
     exit 0
 fi
 
+if (( TOTAL_SUBMIT == 0 )); then
+    printf '\nAll requested stages are already complete. No jobs submitted.\n'
+    exit 0
+fi
+
 command -v bsub >/dev/null || fail 'bsub not available'
 
 # ==========================================================
 # Prepare workflow logs
 # ==========================================================
+
 mkdir -p "$ROOT_DIR/logs/$CAMPAIGN_NAME"
+
 WORKFLOW_LOG=$(mktemp -d "$ROOT_DIR/logs/$CAMPAIGN_NAME/$(date +%Y%m%d-%H%M%S)_${MODE}_XXXXXX")
+
 cp "$JOB_DIR/run.lsf" "$WORKFLOW_LOG/run.lsf"
+
 SUBMISSION_LOG="$WORKFLOW_LOG/submission.log"
 {
     printf 'Submission: %s\nHost: %s\nCampaign: %s\nWorkflow: %s\nDependency: %s\nPython: %s\n' "$(date -Is)" "$(hostname)" "$CAMPAIGN_NAME" "$MODE" "$DEPENDENCY" "$PYTHON"
@@ -300,6 +381,7 @@ printf '\nWorkflow logs: %s\n' "$WORKFLOW_LOG"
 for stage in "${STAGES[@]}"; do
     mkdir -p "$WORKFLOW_LOG/$stage"
     cp "$TMP/$stage.log" "$WORKFLOW_LOG/$stage/plan.log"
+    printf '%s\n' "${PENDING[$stage]}" > "$WORKFLOW_LOG/$stage/submitted_indices"
 done
 
 printf 'stage\tjob_id\tdependency\n' > "$WORKFLOW_LOG/jobs.tsv"
@@ -322,25 +404,41 @@ all_success() {
 
 stage_dependency() {
     case "$1" in
+
         test)
-            if [[ "$MODE" == train_test ]]; then
-                if [[ "$DEPENDENCY" == paired ]] && (( COUNTS[train] > 1 )); then
+            if [[ -n "${IDS[train]:-}" ]]; then
+
+                if [[ "$DEPENDENCY" == paired ]] &&
+                    (( COUNTS[train] > 1 )); then
+
                     printf 'done(%s[*])' "${IDS[train]}"
+
                 else
                     all_success train
                 fi
+
             fi
             ;;
+
         consolidate)
-            if [[ "$MODE" != consolidate ]]; then
+            if [[ -n "${IDS[test]:-}" ]]; then
                 all_success test
+
+            elif [[ -n "${IDS[train]:-}" ]]; then
+                all_success train
             fi
             ;;
+
     esac
+
     return 0
 }
 
 for stage in "${STAGES[@]}"; do
+    if (( SUBMIT_COUNTS[$stage] == 0 )); then
+        printf '\nStage: %s | all groups reused; no submission\n' "$stage" | tee -a "$SUBMISSION_LOG"
+        continue
+    fi
     dep=$(stage_dependency "$stage")
     LOG_DIR="$WORKFLOW_LOG/$stage"
     export MLBC_PYTHON_SCRIPT="run/${stage}.py"
@@ -392,9 +490,10 @@ for stage in "${STAGES[@]}"; do
     printf 'Status: bjobs -a %s\n' "${IDS[$stage]}"
     suffix=
     if (( COUNTS[$stage] > 1 )); then
-        suffix=_1
+        first_index=${PENDING[$stage]%%,*}
+        suffix="_$first_index"
     fi
-    printf 'Live log: tail -F %q\n' "$LOG_DIR/job_${IDS[$stage]}${suffix}.ansi"
+    printf 'Live log: tail -F %q\n' "$LOG_DIR/job_${IDS[$stage]}${suffix}.log"
 done
 
 printf '\nWorkflow submitted:\n'

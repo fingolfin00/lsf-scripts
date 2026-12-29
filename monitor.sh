@@ -390,10 +390,52 @@ show_workflow_timing() {
     printf '%sElapsed:%s   %s\n' "$BOLD" "$RESET" "$(format_duration "$elapsed" "$precision")"
 }
 
+# Estimate remaining wall time by filling the currently observed running
+# slots with pending tasks. No estimate when progress or timings are unknown.
+# A running task exceeding the mean is assumed to need another mean runtime.
+estimate_stage_eta() {
+    local stage=$1 mean=$2 i key stat runtime remaining pending=0 slots=0 j min_slot
+    local -a loads=()
+    for ((i=1; i<=COUNT[$stage]; i++)); do
+        key=$stage,$i
+        stat=${STATE[$key]:-UNKNOWN}
+        case "$stat" in
+            DONE|REUSED) ;;
+            PEND|WAIT|PROV) pending=$((pending+1)) ;;
+            RUN)
+                runtime=${RUN_TIME[$key]:-}
+                [[ -n "$runtime" && -n "$mean" ]] || return 1
+                remaining=$((mean-runtime))
+                if (( remaining <= 0 )); then remaining=$mean; fi
+                loads+=("$remaining")
+                slots=$((slots+1)) ;;
+            *) return 1 ;;
+        esac
+    done
+    if (( slots == 0 )); then
+        if (( pending == 0 )); then printf '0'; return 0; fi
+        return 1
+    fi
+    [[ -n "$mean" ]] && (( mean > 0 )) || return 1
+    # Greedy scheduling on currently occupied slots (not the configured cap).
+    for ((i=0; i<pending; i++)); do
+        min_slot=0
+        for ((j=1; j<slots; j++)); do
+            if (( loads[j] < loads[min_slot] )); then min_slot=$j; fi
+        done
+        loads[min_slot]=$((loads[min_slot]+mean))
+    done
+    remaining=0
+    for runtime in "${loads[@]}"; do
+        if (( runtime > remaining )); then remaining=$runtime; fi
+    done
+    printf '%s' "$remaining"
+}
+
 show_stage_timing() {
     local stage i key stat first last start runtime elapsed mean total coverage
-    local completed known expected active incomplete done_expected
-    printf '\n%s%-12s %15s %15s %15s %12s%s\n' "$BOLD" STAGE ELAPSED MEAN_DONE TOTAL_RUNTIME COVERAGE "$RESET"
+    local completed known expected active incomplete done_expected eta
+    printf '\n%s%-12s %15s %15s %15s %15s %12s%s\n' "$BOLD" STAGE ELAPSED MEAN_DONE CPU/GPU_TIME ETA COVERAGE "$RESET"
     for stage in "${STAGES[@]}"; do
         first=0 last=0 total=0 completed=0 known=0 expected=0
         active=0 incomplete=0 done_expected=0
@@ -445,16 +487,18 @@ show_stage_timing() {
         if (( known == 0 )); then total=; fi
         coverage=-
         if (( expected > 0 )); then coverage="$known/$expected"; fi
-        printf '%-12s %15s %15s %15s %12s\n' "$stage" \
+        eta=$(estimate_stage_eta "$stage" "$mean") || eta=
+        printf '%-12s %15s %15s %15s %15s %12s\n' "$stage" \
             "$(format_duration "$elapsed")" \
             "$(format_duration "$mean")" \
             "$(format_duration "$total")" \
+            "$(format_duration "$eta")" \
             "$coverage"
         if (( done_known < done_expected )); then
             printf '%s  Mean based on %d/%d successful tasks with timing data.%s\n' "$DIM" "$done_known" "$done_expected" "$RESET"
         fi
     done
-    printf '%sElapsed: first start to last finish (or now). Mean: successful tasks only.\nTotal runtime: sum of known task wall times, including active and failed tasks.\nCoverage: runtime data / started or potentially started tasks; totals may be partial.\nScheduler timings are approximate (minute precision).%s\n' "$DIM" "$RESET"
+    printf '%sElapsed: first start to last finish (or now). Mean: successful tasks only.\nCPU/GPU time: sum of known job wall times (not CPU-core hours or device utilization).\nETA: estimated remaining stage time at current running concurrency; excludes extra queue/dependency delays.\nETA unavailable without completed timing samples or running jobs, or with failed/unknown/suspended tasks.\nCoverage: runtime data / started or potentially started tasks; totals may be partial.\nScheduler timings are approximate (minute precision).%s\n' "$DIM" "$RESET"
 }
 
 # ==========================================================

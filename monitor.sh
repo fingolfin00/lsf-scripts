@@ -8,7 +8,7 @@ source "$SCRIPT_DIR/utils/planning.sh"
 
 ROOT_DIR="${MLBC_ROOT_DIR:-/work/cmcc/jd19424/ML/MLBC}"
 LOG_ROOT="$ROOT_DIR/logs"
-INTERVAL=5
+INTERVAL=20
 WATCH=0 TASKS=0 LATEST=0
 SELECTOR= FOLLOW_STAGE= FOLLOW_INDEX=
 TASK_FILTER=all
@@ -16,14 +16,16 @@ FOLLOW_LINES=+1
 LINES_SET=0
 declare -a WORKFLOWS=() STAGES=()
 declare -A COUNT IDS DEP STATE HOST QUEUE SUBMITTED
+# Epoch seconds; missing entries indicate unavailable timing data.
+declare -A SUBMIT_TIME START_TIME FINISH_TIME WAIT_TIME RUN_TIME
 
 usage() {
     cat <<'USAGE'
 Usage: ./monitor.sh [workflow_directory | job_id | --latest] [options]
   No selector              List recent workflows
   --watch                  Refresh continuously (Ctrl+C only stops monitoring)
-  --interval SECONDS       Refresh interval (default 5)
-  --tasks                  Show individual task statuses
+  --interval SECONDS       Refresh interval (default 20)
+  --tasks                  Show individual task statuses and timings
   --active                 Show running, pending and suspended tasks
   --failed                 Show failed and blocked tasks
   --follow STAGE [INDEX]   Follow one job log; index required for arrays
@@ -173,17 +175,124 @@ follow_log() {
 }
 
 # ==========================================================
+# Timing helpers
+# ==========================================================
+
+format_duration() {
+    local seconds=${1:-} precision=${2:-minute}
+    if [[ ! "$seconds" =~ ^[0-9]+$ ]]; then
+        printf -- '-'
+        return
+    fi
+    if [[ "$precision" == minute ]]; then
+        seconds=$(( (seconds+30)/60*60 ))
+        printf '%02dh %02dm' "$((seconds/3600))" "$((seconds%3600/60))"
+        return
+    fi
+    printf '%02dh %02dm %02ds' "$((seconds/3600))" "$((seconds%3600/60))" "$((seconds%60))"
+}
+
+# LSF short timestamps may omit the year. Resolve them relative to the
+# snapshot and roll back one year if the resulting date is in the future.
+parse_timestamp() {
+    local value=$1 epoch year
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    # LSF appends a marker such as L to finish_time. GNU date otherwise
+    # interprets L as a military timezone (UTC+11).
+    if [[ "$value" =~ ^(.*[0-9])[[:space:]]+[LE]$ ]]; then
+        value=${BASH_REMATCH[1]}
+    fi
+    case "$value" in ''|-|N/A|n/a|Unknown|unknown) return 1 ;; esac
+    if [[ "$value" =~ ^([A-Za-z]{3}[[:space:]]+[0-9]{1,2}[[:space:]]+[0-9]{2}:[0-9]{2}(:[0-9]{2})?)$ ]]; then
+        year=$(date -d "@$NOW" +%Y)
+        epoch=$(LC_ALL=C date -d "$value $year" +%s 2>/dev/null) || return 1
+        if (( epoch > NOW )); then
+            epoch=$(LC_ALL=C date -d "$value $((year-1))" +%s 2>/dev/null) || return 1
+        fi
+    elif [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[T[:space:]] ]]; then
+        epoch=$(LC_ALL=C date -d "$value" +%s 2>/dev/null) || return 1
+    else
+        return 1
+    fi
+    (( epoch > 0 && epoch <= NOW )) || return 1
+    printf '%s' "$epoch"
+}
+
+read_workflow_time() {
+    local name=${DIR##*/}
+    WORKFLOW_START=
+    # submit.sh creates workflow directories with YYYYMMDD-HHMMSS prefixes.
+    if [[ "$name" =~ ^([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})_ ]]; then
+        WORKFLOW_START=$(parse_timestamp "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}") || WORKFLOW_START=
+    fi
+}
+
+record_timing() {
+    local key=$1 stat=$2 submitted=$3 started=$4 finished=$5
+    local sub start end
+    sub=$(parse_timestamp "$submitted") || sub=
+    start=$(parse_timestamp "$started") || start=
+    end=
+    if [[ "$stat" == DONE || "$stat" == EXIT ]]; then
+        end=$(parse_timestamp "$finished") || end=
+    fi
+
+    # Scheduler times are rounded to the minute. Do not shift the first
+    # start or submission before the known workflow creation time.
+    if [[ -n "$WORKFLOW_START" ]]; then
+        if [[ -n "$sub" ]] && (( sub < WORKFLOW_START && WORKFLOW_START-sub < 60 )); then sub=$WORKFLOW_START; fi
+        if [[ -n "$start" ]] && (( start < WORKFLOW_START && WORKFLOW_START-start < 60 )); then start=$WORKFLOW_START; fi
+        if [[ -n "$end" && -n "$start" ]] && (( end < start && start-end < 60 )); then end=$start; fi
+    fi
+
+    if [[ -n "$sub" ]]; then SUBMIT_TIME[$key]=$sub; fi
+    if [[ -n "$start" ]]; then START_TIME[$key]=$start; fi
+    if [[ "$stat" == DONE || "$stat" == EXIT ]]; then
+        if [[ -n "$end" ]]; then FINISH_TIME[$key]=$end; fi
+    else
+        end=$NOW
+    fi
+
+    if [[ -n "$start" && -n "$sub" ]] && (( start >= sub )); then
+        WAIT_TIME[$key]=$((start-sub))
+    elif [[ -z "$start" && -n "$sub" && -n "$end" ]] && (( end >= sub )); then
+        case "$stat" in
+            PEND|WAIT|PROV|PSUSP) WAIT_TIME[$key]=$((end-sub)) ;;
+        esac
+    fi
+    if [[ -n "$start" && -n "$end" ]] && (( end >= start )); then
+        case "$stat" in
+            RUN|USUSP|SSUSP|DONE|EXIT) RUN_TIME[$key]=$((end-start)) ;;
+        esac
+    fi
+    return 0
+}
+
+# ==========================================================
 # Scheduler status and dependency diagnosis
 # ==========================================================
 
 # Never infer success from absent scheduler rows.
 query_stage() {
     local stage=$1 id=${IDS[$1]:-}
-    local raw rc=0 jid idx stat queue host extra
+    local raw rc=0 jid idx stat queue host submitted started finished extra
     [[ -n "$id" && "${SUBMITTED[$stage]}" != none ]] || return 0
-    raw=$(LC_ALL=C bjobs -a -noheader -o 'jobid jobindex stat queue exec_host' "$id" 2>&1) || rc=$?
-    if (( rc != 0 )); then printf 'Warning: %s (%s): %s\n' "$stage" "$id" "$raw" >&2; fi
-    while read -r jid idx stat queue host extra; do
+    raw=$(LC_ALL=C bjobs -a -noheader -o "jobid jobindex stat queue exec_host submit_time start_time finish_time delimiter='|'" "$id" 2>&1) || rc=$?
+    if (( rc != 0 )); then
+        printf 'Warning: %s (%s): timing query failed: %s\n' "$stage" "$id" "$raw" >&2
+        # Preserve status monitoring on LSF versions without timing fields.
+        rc=0
+        raw=$(LC_ALL=C bjobs -a -noheader -o "jobid jobindex stat queue exec_host delimiter='|'" "$id" 2>&1) || rc=$?
+        if (( rc != 0 )); then
+            printf 'Warning: %s (%s): %s\n' "$stage" "$id" "$raw" >&2
+            return 0
+        fi
+    fi
+    while IFS='|' read -r jid idx stat queue host submitted started finished extra; do
+        jid=${jid//[[:space:]]/}
+        idx=${idx//[[:space:]]/}
+        stat=${stat//[[:space:]]/}
         [[ "$jid" == "$id" || "$jid" =~ ^${id}\[[0-9]+\]$ ]] || continue
         [[ "$stat" =~ ^(PEND|RUN|DONE|EXIT|PSUSP|USUSP|SSUSP|WAIT|UNKWN|ZOMBI|PROV)$ ]] || continue
         if (( COUNT[$stage] == 1 )); then
@@ -195,6 +304,7 @@ query_stage() {
         STATE[$stage,$idx]=$stat
         QUEUE[$stage,$idx]=${queue:--}
         HOST[$stage,$idx]=${host:--}
+        record_timing "$stage,$idx" "$stat" "$submitted" "$started" "$finished"
     done <<< "$raw"
     return 0
 }
@@ -221,6 +331,9 @@ refresh_status() {
     local stage i
     read_jobs
     STATE=() HOST=() QUEUE=()
+    SUBMIT_TIME=() START_TIME=() FINISH_TIME=() WAIT_TIME=() RUN_TIME=()
+    NOW=$(date +%s)
+    read_workflow_time
     for stage in "${STAGES[@]}"; do
         for ((i=1; i<=COUNT[$stage]; i++)); do
             if ! contains_group_index "${SUBMITTED[$stage]}" "$i"; then STATE[$stage,$i]=REUSED; fi
@@ -232,6 +345,116 @@ refresh_status() {
             if failed_dependency "$stage" "$i"; then STATE[$stage,$i]=BLOCKED; fi
         done
     done
+}
+
+# ==========================================================
+# Workflow and stage timing summaries
+# ==========================================================
+
+show_workflow_timing() {
+    local stage i key stat end=0 active=0 incomplete=0 submitted=0 elapsed= precision=minute
+    if [[ -z "$WORKFLOW_START" ]]; then
+        printf 'Elapsed:   - (submission timestamp unavailable)\n'
+        return
+    fi
+    printf '%sSubmitted:%s %s\n' "$BOLD" "$RESET" "$(date -d "@$WORKFLOW_START" -Is)"
+    for stage in "${STAGES[@]}"; do
+        for ((i=1; i<=COUNT[$stage]; i++)); do
+            key=$stage,$i
+            stat=${STATE[$key]:-UNKNOWN}
+            case "$stat" in
+                REUSED) continue ;;
+                DONE|EXIT)
+                    if [[ -n "${FINISH_TIME[$key]:-}" ]]; then
+                        if (( FINISH_TIME[$key] > end )); then end=${FINISH_TIME[$key]}; fi
+                    else
+                        incomplete=1
+                    fi ;;
+                UNKNOWN|UNKWN|ZOMBI) incomplete=1 ;;
+                *) active=1 ;;
+            esac
+            submitted=$((submitted+1))
+        done
+    done
+    if (( active )); then
+        precision=second
+        end=$NOW
+    elif (( incomplete )); then
+        printf '%sElapsed:%s   - (incomplete scheduler records)\n' "$BOLD" "$RESET"
+        return
+    elif (( submitted == 0 )); then
+        printf '%sElapsed:%s   - (all groups reused)\n' "$BOLD" "$RESET"
+        return
+    fi
+    if (( end >= WORKFLOW_START )); then elapsed=$((end-WORKFLOW_START)); fi
+    printf '%sElapsed:%s   %s\n' "$BOLD" "$RESET" "$(format_duration "$elapsed" "$precision")"
+}
+
+show_stage_timing() {
+    local stage i key stat first last start runtime elapsed mean total coverage
+    local completed known expected active incomplete done_expected
+    printf '\n%s%-12s %15s %15s %15s %12s%s\n' "$BOLD" STAGE ELAPSED MEAN_DONE TOTAL_RUNTIME COVERAGE "$RESET"
+    for stage in "${STAGES[@]}"; do
+        first=0 last=0 total=0 completed=0 known=0 expected=0
+        active=0 incomplete=0 done_expected=0
+        local done_total=0 done_known=0
+        elapsed= mean=
+        for ((i=1; i<=COUNT[$stage]; i++)); do
+            key=$stage,$i
+            stat=${STATE[$key]:-UNKNOWN}
+            [[ "$stat" != REUSED ]] || continue
+            start=${START_TIME[$key]:-}
+            runtime=${RUN_TIME[$key]:-}
+            # Count started tasks and tasks whose start cannot be ruled out.
+            # Pending, blocked and reused tasks do not reduce coverage.
+            case "$stat" in
+                PEND|WAIT|PROV|PSUSP|BLOCKED)
+                    if [[ -n "$start" ]]; then expected=$((expected+1)); fi ;;
+                *) expected=$((expected+1)) ;;
+            esac
+            if [[ -n "$start" ]] && (( first == 0 || start < first )); then first=$start; fi
+            if [[ -n "$runtime" ]]; then
+                total=$((total+runtime))
+                known=$((known+1))
+            fi
+            case "$stat" in
+                DONE|EXIT)
+                    completed=$((completed+1))
+                    if [[ -n "${FINISH_TIME[$key]:-}" ]]; then
+                        if (( FINISH_TIME[$key] > last )); then last=${FINISH_TIME[$key]}; fi
+                    else
+                        incomplete=1
+                    fi
+                    if [[ "$stat" == DONE ]]; then
+                        done_expected=$((done_expected+1))
+                        if [[ -n "$runtime" ]]; then
+                            done_total=$((done_total+runtime))
+                            done_known=$((done_known+1))
+                        fi
+                    fi ;;
+                UNKNOWN|UNKWN|ZOMBI) incomplete=1 ;;
+                *) active=1 ;;
+            esac
+            case "$stat" in
+                RUN|DONE|USUSP|SSUSP) [[ -n "$start" ]] || incomplete=1 ;;
+            esac
+        done
+        if (( active )); then last=$NOW; fi
+        if (( first > 0 && last >= first && incomplete == 0 )); then elapsed=$((last-first)); fi
+        if (( done_known > 0 )); then mean=$((done_total/done_known)); fi
+        if (( known == 0 )); then total=; fi
+        coverage=-
+        if (( expected > 0 )); then coverage="$known/$expected"; fi
+        printf '%-12s %15s %15s %15s %12s\n' "$stage" \
+            "$(format_duration "$elapsed")" \
+            "$(format_duration "$mean")" \
+            "$(format_duration "$total")" \
+            "$coverage"
+        if (( done_known < done_expected )); then
+            printf '%s  Mean based on %d/%d successful tasks with timing data.%s\n' "$DIM" "$done_known" "$done_expected" "$RESET"
+        fi
+    done
+    printf '%sElapsed: first start to last finish (or now). Mean: successful tasks only.\nTotal runtime: sum of known task wall times, including active and failed tasks.\nCoverage: runtime data / started or potentially started tasks; totals may be partial.\nScheduler timings are approximate (minute precision).%s\n' "$DIM" "$RESET"
 }
 
 # ==========================================================
@@ -305,7 +528,7 @@ matches_task_filter() {
 show_tasks() {
     local stage i id stat shown=0
     printf '\n%sTasks (%s)%s\n' "$BOLD" "$TASK_FILTER" "$RESET"
-    printf '%s%-12s %6s %-20s %-12s %-15s %s%s\n' "$BOLD" STAGE GROUP JOB STATUS QUEUE HOST "$RESET"
+    printf '%s%-12s %6s %-20s %-12s %-15s %15s %15s %s%s\n' "$BOLD" STAGE GROUP JOB STATUS QUEUE WAIT RUNTIME HOST "$RESET"
 
     for stage in "${STAGES[@]}"; do
         for ((i=1; i<=COUNT[$stage]; i++)); do
@@ -319,18 +542,24 @@ show_tasks() {
             fi
             printf '%-12s %6d %-20s ' "$stage" "$i" "$id"
             print_status "$stat" 12
-            printf ' %-15s %s\n' "${QUEUE[$stage,$i]:--}" "${HOST[$stage,$i]:--}"
+            printf ' %-15s %15s %15s %s\n' "${QUEUE[$stage,$i]:--}" \
+                "$(format_duration "${WAIT_TIME[$stage,$i]:-}")" \
+                "$(format_duration "${RUN_TIME[$stage,$i]:-}")" \
+                "${HOST[$stage,$i]:--}"
             shown=$((shown+1))
         done
     done
     if (( shown == 0 )); then printf '%sNo matching tasks.%s\n' "$DIM" "$RESET"; fi
-    printf '%s%d tasks shown.%s\n' "$DIM" "$shown" "$RESET"
+    printf '%s%d tasks shown. Wait includes dependencies; runtime includes suspension time.%s\n' "$DIM" "$shown" "$RESET"
 }
 
 snapshot() {
-    printf '%sWorkflow:%s %s\n%sUpdated:%s  %s\n\n' "$BOLD" "$RESET" "$DIR" "$BOLD" "$RESET" "$(date -Is)"
     refresh_status
+    printf '%sWorkflow:%s %s\n%sUpdated:%s  %s\n' "$BOLD" "$RESET" "$DIR" "$BOLD" "$RESET" "$(date -d "@$NOW" -Is)"
+    show_workflow_timing
+    printf '\n'
     show_summary
+    show_stage_timing
     if (( TASKS )); then show_tasks; fi
 }
 
